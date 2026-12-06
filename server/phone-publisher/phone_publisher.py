@@ -376,10 +376,13 @@ def main() -> int:
 
     # 只有全部 POST 成功才推进状态；失败下一轮会重发（站点写入是幂等的）。
     new_state.update(pending_state)
-    state["days"] = {
-        k: v for k, v in new_state.items()
-        if k >= (today - timedelta(days=max(1, args.days) - 1)).isoformat()
-    }
+    # ⚠️ 裁剪按 WINDOW_DAYS，不是按本轮 `--days`：用 --days 7 跑一次就把 8~29 天的
+    #    状态抹掉，下一轮完整扫描会认为那 20 多天从没发过，于是把几 MB 原始文档
+    #    整段重发一遍（实测踩过）。没扫到的天原样留着。
+    keep = dict(days_state)
+    keep.update(new_state)
+    keep_from = (today - timedelta(days=max(1, WINDOW_DAYS) - 1)).isoformat()
+    state["days"] = {k: v for k, v in keep.items() if k >= keep_from}
     save_state(state)
     print(f"✓ 已发布 {len(raw_docs)} 份原始文档 / {len(agg_days)} 天聚合")
     return 0
