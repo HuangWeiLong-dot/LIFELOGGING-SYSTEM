@@ -69,6 +69,15 @@ public final class Heartbeat {
                         || status == BatteryManager.BATTERY_STATUS_FULL;
                     JSONObject meta = new JSONObject();
                     meta.put("charging", charging);
+                    // 温度和健康度：只有本地事件会保留，聚合/公开归档都不带
+                    int temp = state.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+                    if (temp > 0) meta.put("temp", temp / 10.0);
+                    int mv = state.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1);
+                    if (mv > 0) meta.put("voltage", mv);
+                    int health = state.getIntExtra(BatteryManager.EXTRA_HEALTH, -1);
+                    if (health >= 0) meta.put("health", health);
+                    int plugged = state.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
+                    if (plugged >= 0) meta.put("plugged", plugged);
                     JSONObject e = new JSONObject();
                     e.put("ts", now);
                     e.put("domain", "phone");
@@ -101,12 +110,21 @@ public final class Heartbeat {
         } catch (Exception ignored) {
         }
 
-        if (events.length() == 0) return;
-        try {
-            JSONObject body = new JSONObject();
-            body.put("events", events);
-            Http.post(app, body.toString());
-        } catch (Exception ignored) {
+        if (events.length() > 0) {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("events", events);
+                Http.post(app, body.toString());
+            } catch (Exception ignored) {
+            }
         }
+
+        // 状态量（免打扰/铃声/亮度、流量、步数、照片、Wi-Fi、音频出口）
+        PhoneSnapshot.send(app);
+
+        // 顺便把 outbox 里积压的补发冲掉，并把「还压着多少 / 丢过多少」报一条上去。
+        // 放在心跳里而不是每次 POST 后：闹钟 15 分钟一次，网络恢复时也会走这里。
+        Http.flush(app);
+        Http.reportQueue(app);
     }
 }

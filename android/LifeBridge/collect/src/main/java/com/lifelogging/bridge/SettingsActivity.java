@@ -86,17 +86,16 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        boolean granted = notificationAccessGranted();
-        status.setText(granted
-            ? "Notification access: granted ✓"
-            : "Notification access: not granted — tap the button below and enable Life Bridge");
-        status.setTextColor(granted ? 0xFF2E7D32 : 0xFFC62828);
-    }
-
-    private boolean notificationAccessGranted() {
-        String flat = Settings.Secure.getString(
-            getContentResolver(), "enabled_notification_listeners");
-        return flat != null && flat.contains(getPackageName());
+        // ⚠️ 「权限给了」和「服务连上了」是两件事：被系统解绑时权限还在，
+        //    但通知 / 屏幕 / Now Playing 一条都不会上报。只显示前者会骗人。
+        boolean granted = BridgeService.hasAccess(this);
+        boolean running = BridgeService.isConnected();
+        status.setText(running
+            ? "Notification access: connected ✓"
+            : granted
+                ? "Notification access: granted, but the service is not running — toggle it off and on"
+                : "Notification access: not granted — tap the button below and enable Life Bridge");
+        status.setTextColor(running ? 0xFF2E7D32 : 0xFFC62828);
     }
 
     /**

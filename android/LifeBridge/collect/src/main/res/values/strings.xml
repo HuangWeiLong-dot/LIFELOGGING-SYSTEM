@@ -2,4 +2,6 @@
 <resources>
     <string name="app_name">Life Bridge</string>
     <string name="service_name">Life Bridge Collector</string>
+    <string name="typing_service_label">LifePassion typing counter</string>
+    <string name="typing_service_desc">Counts how many characters you type each day. Password fields are skipped and no text ever leaves the phone.</string>
 </resources>
