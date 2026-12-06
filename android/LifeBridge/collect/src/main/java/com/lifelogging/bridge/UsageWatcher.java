@@ -155,7 +155,12 @@ public final class UsageWatcher {
                 // 相邻同向的两次不算一次新的开关（亮屏后解锁等操作可能连着补发）。
                 if (screen.equals(lastScreen)) continue;
                 lastScreen = screen;
-                SignalStore.onScreen(ctx, screen);
+                // 只把「今天」的事件计入本地信号：整机掉电几天后补回来的历史事件
+                // 该进中继，不该改 App 上今天亮了多少次屏。
+                if (LocalDate.ofInstant(
+                        Instant.ofEpochMilli(ts), ZoneId.systemDefault()).isEqual(LocalDate.now())) {
+                    SignalStore.onScreen(ctx, screen);
+                }
                 add(out, ts / 1000L, screen, null);
                 continue;
             }
@@ -229,6 +234,82 @@ public final class UsageWatcher {
             out.put(e);
         } catch (Exception ignored) {
         }
+    }
+
+    /**
+     * 一次性回补：把系统历史里 `fromMs` 之后的屏幕事件按天补发到中继。
+     *
+     * 只碰屏幕两条，不碰 app_switch —— 切换那条 Tasker 也在发，补历史会撞车；
+     * 而且常规轮询的游标已经在「现在」，不会把这些历史再发一遍。重跑同一段也
+     * 不会翻倍（中继按 (ts, metric, value_text) 去重）。
+     *
+     * 一天一个 POST：某天失败不牵连别天，也在 outbox 的单条长度限制之内。
+     *
+     * @return 补了什么（`2026-12-02:258,...`），给 logcat 和 bridge_probe 用。
+     */
+    public static String backfillScreen(Context context, long fromMs) {
+        final Context app = context.getApplicationContext();
+        if (!hasAccess(app)) return "usage access missing";
+        UsageStatsManager usm =
+                (UsageStatsManager) app.getSystemService(Context.USAGE_STATS_SERVICE);
+        if (usm == null) return "no UsageStatsManager";
+
+        long now = System.currentTimeMillis();
+        if (fromMs <= 0 || fromMs >= now) return "bad from_ms";
+        UsageEvents history = usm.queryEvents(fromMs, now);
+        if (history == null) return "queryEvents returned null";
+
+        TreeMap<String, JSONArray> byDay = new TreeMap<>();
+        String prev = "";
+        UsageEvents.Event ev = new UsageEvents.Event();
+        while (history.hasNextEvent()) {
+            history.getNextEvent(ev);
+            String metric = screenMetric(ev.getEventType());
+            if (metric == null) continue;
+            long ts = ev.getTimeStamp();
+            // 相邻同向不算一次新开关 —— 和常规轮询同一口径，否则补发和实时的数对不上。
+            if (metric.equals(prev)) continue;
+            prev = metric;
+            String day = LocalDate.ofInstant(
+                    Instant.ofEpochMilli(ts), ZoneId.systemDefault()).toString();
+            JSONArray arr = byDay.get(day);
+            if (arr == null) {
+                arr = new JSONArray();
+                byDay.put(day, arr);
+            }
+            add(arr, ts / 1000L, metric, null);
+        }
+
+        StringBuilder sent = new StringBuilder();
+        for (Map.Entry<String, JSONArray> en : byDay.entrySet()) {
+            JSONArray arr = en.getValue();
+            if (arr.length() == 0) continue;
+            try {
+                JSONObject body = new JSONObject();
+                body.put("events", arr);
+                Http.post(app, body.toString());
+                if (sent.length() > 0) sent.append(',');
+                sent.append(en.getKey()).append(':').append(arr.length());
+            } catch (Exception ignored) {
+            }
+        }
+
+        // 回执走同一条队列（顺序在其后）：中继里看到它，就说明前面的 POST 至少交出去了。
+        try {
+            JSONObject e = new JSONObject();
+            e.put("ts", System.currentTimeMillis() / 1000L);
+            e.put("domain", "phone");
+            e.put("source", "lifebridge");
+            e.put("metric", "bridge_probe");
+            e.put("value_text", "backfill_sent=" + sent);
+            JSONArray arr = new JSONArray();
+            arr.put(e);
+            JSONObject body = new JSONObject();
+            body.put("events", arr);
+            Http.post(app, body.toString());
+        } catch (Exception ignored) {
+        }
+        return sent.length() > 0 ? sent.toString() : "no screen events in window";
     }
 
     /**
