@@ -44,7 +44,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import header, load_config  # noqa: E402
-from normalize import phone_category_intervals, summarize_phone  # noqa: E402
+from normalize import phone_app_name, phone_category_intervals, summarize_phone  # noqa: E402
 from translate import (  # noqa: E402
     Translator, _needs_more_translation, has_cjk,
 )
@@ -151,10 +151,21 @@ def non_negative(value: Any, digits: int = 0) -> float | int | None:
 
 
 def meta_of(row: sqlite3.Row) -> dict[str, Any]:
+    """sqlite 行（meta_json 字符串）或 dict 行（meta 已是 dict）都能用。
+
+    后者来自 `server/phone-publisher/`：它不经过数据库，直接把中继事件
+    组装成同样的形状再调 `build_phone`。
+    """
+    try:
+        direct = row["meta"]
+    except (KeyError, IndexError, TypeError):
+        direct = None
+    if isinstance(direct, dict):
+        return direct
     try:
         data = json.loads(row["meta_json"] or "{}")
         return data if isinstance(data, dict) else {}
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, KeyError, IndexError):
         return {}
 
 
@@ -605,16 +616,22 @@ def build_phone(rows: list[sqlite3.Row]) -> dict | None:
     if not rows:
         return None
 
+    # 手机侧的事件种类。前 9 个是 2026-11 之前就有的；后面是从 LifePassion 2.3
+    # 开始补的状态量（任务记录、照片张数、流量……）。列表外的 metric 不进聚合，
+    # 但仍然留在原始归档里。
+    keep = (
+        "unlock", "app_switch", "screen_on", "screen_off",
+        "app_usage", "battery", "network", "music", "notification",
+        "typing", "photo_added", "steps", "traffic", "activity",
+        "device_state", "notification_action", "app_install", "app_uninstall",
+    )
     raw = [
         {"ts_utc": row["ts_utc"], "metric": row["metric"], "value_text": row["value_text"],
-         "value_num": row["value_num"]}
+         "value_num": row["value_num"], "meta": meta_of(row)}
         for row in rows
         # app_usage 是手机用 UsageStats 量出来的前台秒数，比切换推断准；
         # summarize_phone 会在它够 5 分钟时自动替换 top_apps 的来源。
-        if row["metric"] in (
-            "unlock", "app_switch", "screen_on", "screen_off",
-            "app_usage", "battery", "network", "music", "notification",
-        )
+        if row["metric"] in keep
     ]
     if not raw:
         return None
@@ -633,12 +650,164 @@ def build_phone(rows: list[sqlite3.Row]) -> dict | None:
     mus = summary.get("music")
     nf = summary.get("notifications")
 
-    return {
-        "unlocks": int(summary.get("unlocks") or 0),
-        "screenOn": sum(1 for r in raw if r["metric"] == "screen_on"),
-        "screenOff": sum(1 for r in raw if r["metric"] == "screen_off"),
-        "screenMinutes": round(float(summary.get("screen_minutes") or 0.0), 1),
-        "appSwitches": int(summary.get("app_switches") or 0),
+    # ---- 新增状态量的聚合 ----
+    def metric_total(metric: str) -> float:
+        total = 0.0
+        for e in raw:
+            if e["metric"] != metric:
+                continue
+            try:
+                total += float(e.get("value_num") or 0)
+            except (TypeError, ValueError):
+                pass
+        return total
+
+    def sampled(metric: str) -> list[tuple[datetime, float, dict]]:
+        """采样型事件 →（时间, 覆盖分钟, 事件）。
+
+        相邻两条之间算前一状态的持续时间；单段最多 15 分钟，避免
+        服务被系统回收几小时后把一整段都记到最后一个状态上。
+        """
+        pts = []
+        for e in raw:
+            if e["metric"] != metric:
+                continue
+            ts = _parse_ts(e.get("ts_utc"))
+            if ts is not None:
+                pts.append((ts, e))
+        pts.sort(key=lambda x: x[0])
+        out = []
+        for i, (ts, e) in enumerate(pts):
+            end = pts[i + 1][0] if i + 1 < len(pts) else ts + timedelta(minutes=5)
+            mins = min(max((end - ts).total_seconds() / 60.0, 0.0), 15.0)
+            out.append((ts, mins, e))
+        return out
+
+    # 行为：静止 / 走路 / 跑步 / 骑车 / 乘车
+    act: dict[str, float] = {}
+    act_keys = {
+        "still": "still", "walking": "walking", "running": "running",
+        "on_bicycle": "cycling", "in_vehicle": "vehicle", "on_foot": "onFoot",
+    }
+    for _, mins, e in sampled("activity"):
+        key = act_keys.get((e.get("value_text") or "").strip())
+        if key:
+            act[key] = act.get(key, 0.0) + mins
+    activity = {
+        k: round(min(v, 1440.0), 1) for k, v in act.items() if v >= 1.0
+    } or None
+
+    # 免打扰 / 静音 / 亮度
+    dnd = silent = 0.0
+    bright: list[float] = []
+    for _, mins, e in sampled("device_state"):
+        meta = e.get("meta") or {}
+        try:
+            if int(meta.get("dnd", 0)) in (1, 2, 3):
+                dnd += mins
+        except (TypeError, ValueError):
+            pass
+        try:
+            if int(meta.get("ringer", 2)) == 0:
+                silent += mins
+        except (TypeError, ValueError):
+            pass
+        b = meta.get("brightness")
+        if isinstance(b, (int, float)) and b >= 0:
+            bright.append(float(b))
+    state = None
+    if dnd or silent or bright:
+        state = {
+            "dndMinutes": round(min(dnd, 1440.0), 1),
+            "silentMinutes": round(min(silent, 1440.0), 1),
+        }
+        if bright:
+            state["avgBrightness"] = round(sum(bright) / len(bright), 1)
+
+    # 通知的结局：点了 / 划掉 / 一键清空（都是次数，不是条数）
+    clicked = dismissed = cleared = 0
+    for e in raw:
+        if e["metric"] != "notification_action":
+            continue
+        action = (e.get("meta") or {}).get("action")
+        if action == "clicked":
+            clicked += 1
+        elif action == "dismissed":
+            dismissed += 1
+        elif action == "cleared_all":
+            cleared += 1
+
+    # 电量温度（有才带）
+    temps = []
+    for e in raw:
+        if e["metric"] != "battery":
+            continue
+        t = (e.get("meta") or {}).get("temp")
+        if isinstance(t, (int, float)):
+            temps.append(float(t))
+
+    def traffic_mb(kind: str) -> float:
+        b = 0.0
+        for e in raw:
+            if e["metric"] == "traffic" and (e.get("value_text") or "") == kind:
+                try:
+                    b += float(e.get("value_num") or 0)
+                except (TypeError, ValueError):
+                    pass
+        return round(b / 1_000_000.0, 2)
+
+    def app_names(metric: str) -> list[str]:
+        names: list[str] = []
+        for e in raw:
+            if e["metric"] != metric:
+                continue
+            name = phone_app_name(str(e.get("value_text") or ""))
+            # 没映射过的包名直接丢掉：公开聚合里不出现 com.xxx
+            if not name or PKG_RE.match(name) or name.lower() == "unknown":
+                continue
+            if name not in names:
+                names.append(name)
+        return names[:20]
+
+    typing_chars = int(round(metric_total("typing")))
+    photos_added = int(round(metric_total("photo_added")))
+    steps = int(round(metric_total("steps")))
+    mobile_mb = traffic_mb("mobile")
+    wifi_mb = traffic_mb("wifi")
+    installed = app_names("app_install")
+    uninstalled = app_names("app_uninstall")
+
+    notif_out = None
+    if nf:
+        notif_out = {
+            "total": int(nf["total"]),
+            "byApp": [[a, int(c)] for a, c in (nf.get("by_app") or [])[:40]],
+        }
+    if clicked or dismissed or cleared:
+        notif_out = notif_out or {"total": 0, "byApp": []}
+        notif_out.update({"clicked": clicked, "dismissed": dismissed, "cleared": cleared})
+
+    # 采集器哑掉的那几天：站点上「没数据」和「没活动」长得一模一样（都是 0m / 0 次），
+    # 而前者会让所有拿屏幕时长做分母的结论一起失真。判据和 reflex 的 day_degraded
+    # 同一条：有心跳、有切换，却一条亮屏都没有 —— 这时屏幕四项留 null，
+    # 前端渲染成「—」（见 LifeToday.vue / LifeDashboard.vue 的 == null 分支）。
+    unlocks = int(summary.get("unlocks") or 0)
+    screen_on = sum(1 for r in raw if r["metric"] == "screen_on")
+    screen_off = sum(1 for r in raw if r["metric"] == "screen_off")
+    screen_minutes = round(float(summary.get("screen_minutes") or 0.0), 1)
+    app_switches = int(summary.get("app_switches") or 0)
+    screen_blind = (screen_on == 0 and app_switches > 0
+                    and any(r["metric"] == "device_state" for r in raw))
+    if screen_blind:
+        print(f"  ⚠️ phone: {app_switches} app switches but zero screen_on — withholding "
+              "screen metrics (collector blind, not a quiet day)", file=sys.stderr)
+
+    out = {
+        "unlocks": None if screen_blind else unlocks,
+        "screenOn": None if screen_blind else screen_on,
+        "screenOff": None if screen_blind else screen_off,
+        "screenMinutes": None if screen_blind else screen_minutes,
+        "appSwitches": app_switches,
         "topApps": apps,
         # 以下四段是 2026-11 新增；Worker 的 PHONE_KEYS 里有对应白名单。
         # 网络 / 音乐里的 last 可能是空串，Worker 的 isName 要求非空，这里转成 None。
@@ -646,6 +815,8 @@ def build_phone(rows: list[sqlite3.Row]) -> dict | None:
             "start": batt["start"], "end": batt["end"],
             "min": batt["min"], "max": batt["max"], "drop": batt["drop"],
             "chargingMinutes": batt["charging_minutes"], "samples": batt["samples"],
+            **({"tempMin": round(min(temps), 1), "tempMax": round(max(temps), 1)}
+               if temps else {}),
         } if batt else None,
         "network": {
             "wifiMinutes": net["wifi_minutes"], "mobileMinutes": net["mobile_minutes"],
@@ -660,11 +831,24 @@ def build_phone(rows: list[sqlite3.Row]) -> dict | None:
             # 歌名截到 120：Worker 对音乐单独放宽到这个长度（见 life.js）
             "tracks": [[str(t)[:120], int(c)] for t, c in (mus.get("tracks") or [])[:40]],
         } if mus else None,
-        "notifications": {
-            "total": int(nf["total"]),
-            "byApp": [[a, int(c)] for a, c in (nf.get("by_app") or [])[:40]],
-        } if nf else None,
+        "notifications": notif_out,
     }
+
+    if typing_chars > 0:
+        out["typing"] = {"chars": typing_chars}
+    if photos_added > 0:
+        out["photos"] = {"added": photos_added}
+    if steps > 0:
+        out["steps"] = steps
+    if mobile_mb > 0 or wifi_mb > 0:
+        out["traffic"] = {"mobileMB": mobile_mb, "wifiMB": wifi_mb}
+    if activity:
+        out["activity"] = activity
+    if state:
+        out["state"] = state
+    if installed or uninstalled:
+        out["appChanges"] = {"installed": installed, "uninstalled": uninstalled}
+    return out
 
 
 def build_ai(rows: list[sqlite3.Row]) -> dict | None:

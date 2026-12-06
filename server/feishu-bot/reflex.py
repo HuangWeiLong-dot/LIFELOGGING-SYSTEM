@@ -21,10 +21,13 @@
 
 规则和阈值（都可以直接在下面改）：
 
-    late_night    00:30–04:00 之间，手机 20 分钟内还有活动
-    screen_heavy  18:00 之后，手机亮屏 ≥ 6 小时
-    leisure_heavy 18:00 之后，单个娱乐应用 ≥ 3 小时
-    long_desktop  电脑快照新鲜（≤30 分钟）且同一窗口连续 ≥ 3 小时
+    late_night       00:30–04:00 之间，手机 20 分钟内还有活动
+    screen_heavy     18:00 之后，手机亮屏 ≥ 6 小时
+    leisure_heavy    18:00 之后，单个娱乐应用 ≥ 3 小时
+    long_desktop     电脑快照新鲜（≤30 分钟）且同一窗口连续 ≥ 3 小时
+    sensor_silent    手机活动整整 13 小时没有
+    collector_blind  心跳里 notif_listener 连续两次为 0，而心跳本身还是新鲜的
+    day_degraded     当天有 app_switch、心跳也新鲜，却一条 screen_on 都没有
 """
 
 from __future__ import annotations
@@ -50,6 +53,32 @@ MIN_GAP_MIN = int(os.environ.get("REFLEX_MIN_GAP_MIN", "60"))
 #    而 Tasker 半夜被杀的话，到下午正好就是这个数。
 SENSOR_STALE_HOURS = float(os.environ.get("REFLEX_SENSOR_STALE_HOURS", "13"))
 SENSOR_CHECK_FROM_HOUR = 13
+
+# 采集器半瞎：心跳里的 notif_listener 连续两次是 0。
+#
+# ⚠️ 为什么 `sensor_silent` 抓不到这种情况 —— 它只看「手机今天有没有活动」，
+#    而 app_switch / battery / traffic 走的是轮询那条链路，通知使用权掉了以后
+#    它们**照常上报**。2026-12-02 起通知、亮屏、解锁、Now Playing 全停，
+#    但没有任何一条规则响过：`sensor_silent` 看到的是一天几百条 app_switch。
+#    所以这里读的是设备自己报上来的状态量，不是「事件多不多」。
+#
+# 心跳每 15 分钟一条；超过 LISTENER_FRESH_MIN 没有心跳 = 手机没电/没网，
+# 那是另一回事，不该报「权限掉了」。
+LISTENER_FRESH_MIN = int(os.environ.get("REFLEX_LISTENER_FRESH_MIN", "45"))
+
+# 当天不变量：手机只要在用，screen_on 就不可能是 0。
+#
+# 这条**不依赖新 App 的 notif_listener 字段**，所以老版本也能抓到同一类缺数据
+# （2026-12-02 起亮屏/解锁/通知全停，而 app_switch 一天几百条，没有任何规则响过）。
+# 起点放在 12 点：半天不碰手机是可能的，一整个上午一次都没亮屏不是。
+DEGRADED_FROM_HOUR = int(os.environ.get("REFLEX_DEGRADED_FROM_HOUR", "12"))
+DEGRADED_MIN_SWITCHES = int(os.environ.get("REFLEX_DEGRADED_MIN_SWITCHES", "5"))
+
+# 只有通知监听服务能给出的事件。最后一条的时间用来回答「从什么时候开始瞎的」。
+_LISTENER_METRICS = frozenset({
+    "notification", "notification_action", "screen_on", "screen_off",
+    "unlock", "music",
+})
 
 # 夜里这几个小时只有「Late night」能说话；其余规则白天才有意义。
 QUIET_FROM_HOUR = 23
@@ -104,6 +133,29 @@ def _last_activity(events: list[dict]) -> datetime | None:
           if isinstance(e, dict) and e.get("metric") in _ACTIVITY_METRICS]
     ts = [t for t in ts if t is not None]
     return max(ts) if ts else None
+
+
+def _device_states(events: list[dict], limit: int = 2) -> list[tuple[datetime, dict]]:
+    """最近的几条 `device_state` 心跳，新的在前。"""
+    rows: list[tuple[datetime, dict]] = []
+    for e in events:
+        if isinstance(e, dict) and e.get("metric") == "device_state":
+            t = _dt(e.get("ts_utc"))
+            if t is not None:
+                rows.append((t, e))
+    rows.sort(key=lambda x: x[0], reverse=True)
+    return rows[:limit]
+
+
+def _listener_off(row: dict) -> bool | None:
+    """心跳里的 listener 状态。缺字段 = 老版本 App，**不猜**（返回 None）。"""
+    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+    if "notif_listener" not in meta:
+        return None
+    try:
+        return int(meta.get("notif_listener")) == 0
+    except (TypeError, ValueError):
+        return None
 
 
 def _quiet(now: datetime) -> bool:
@@ -248,6 +300,81 @@ def evaluate(now: datetime, day_iso: str, *, events: list[dict],
                     "Either the phone is dead or Tasker was killed — go check.",
                 ])
             take("sensor_silent", _sensor_alert)
+
+        # 6. 采集器半瞎 —— 通知监听掉了，而轮询链路看起来一切正常。
+        def _collector_alert() -> dict | None:
+            rows = _device_states(events)
+            if len(rows) < 2:
+                return None
+            if _listener_off(rows[0][1]) is not True:
+                return None
+            # ⚠️ 要连续两次。改权限、系统重绑的那几十秒里也会有一条 0，
+            #    为它发一条打扰不值。
+            if _listener_off(rows[1][1]) is not True:
+                return None
+            fresh_at = rows[0][0]
+            if now - fresh_at > timedelta(minutes=LISTENER_FRESH_MIN):
+                return None      # 心跳本身都陈旧 = 没电/没网，不是权限
+            meta = rows[0][1].get("meta") or {}
+            granted = str(meta.get("notif_perm")) == "1"
+
+            if granted:
+                lines = ["Notification access is granted, but the listener service is not bound."]
+            else:
+                lines = ["Notification access is off."]
+            lines.append("Notifications, screen time, unlocks and Now Playing all stopped; "
+                         "apps, battery and traffic still upload, so nothing else looks broken.")
+            lost_ts = [t for t in (_dt(e.get("ts_utc")) for e in events
+                                   if isinstance(e, dict)
+                                   and e.get("metric") in _LISTENER_METRICS)
+                       if t is not None]
+            if lost_ts:
+                last = max(lost_ts)
+                lines.append(f"Last one {last.astimezone(now.tzinfo or last.tzinfo):%H:%M} "
+                             f"({_hm((now - last).total_seconds() / 60)} ago).")
+            lines.append("Toggle it off and on: Settings → Notification access → Life Bridge."
+                         if granted else
+                         "Enable it: Settings → Notification access → Life Bridge.")
+            return _alert("collector_blind", "Collector", lines)
+        take("collector_blind", _collector_alert)
+
+        # 7. 当天不变量 —— 心跳新鲜、app_switch 有一堆，screen_on 却是 0。
+        #
+        #    站点上「没数据」和「没活动」长得一模一样（都是 0 分钟 / 0 次），
+        #    而前者会让所有拿屏幕时长当分母的结论一起失真。这条把区别说出来。
+        #    排在 collector_blind 后面：同一个毛病，能报出原因的优先。
+        if now.hour >= DEGRADED_FROM_HOUR:
+            def _degraded_alert() -> dict | None:
+                rows = _device_states(events, limit=1)
+                if not rows or now - rows[0][0] > timedelta(minutes=LISTENER_FRESH_MIN):
+                    return None       # 心跳都陈旧 = 没电/没网，那是 sensor_silent 的领域
+                switches = 0
+                newest = None
+                for e in events:
+                    if not isinstance(e, dict):
+                        continue
+                    if e.get("metric") == "screen_on":
+                        return None   # 有亮屏事件，今天只是用得少
+                    if e.get("metric") == "app_switch":
+                        switches += 1
+                    if e.get("domain") == "phone":
+                        t = _dt(e.get("ts_utc"))
+                        if t is not None and (newest is None or t > newest):
+                            newest = t
+                if switches < DEGRADED_MIN_SWITCHES:
+                    return None
+                lines = [f"{switches} app switches today but zero screen_on events.",
+                         "Screen time on the site is 0 for today — treat it as missing, "
+                         "not as a quiet day."]
+                if newest is not None:
+                    lines.append(f"Last phone event "
+                                 f"{newest.astimezone(now.tzinfo or newest.tzinfo):%H:%M}; "
+                                 "screen/unlock stopped while the rest kept uploading.")
+                lines.append("Screen events need Usage access on the new build and "
+                             "notification access on the old one — re-check Life Bridge "
+                             "there, then open the app once.")
+                return _alert("day_degraded", "Degraded day", lines)
+            take("day_degraded", _degraded_alert)
 
     # 一次只发一条：同一轮堆三条会像系统坏了。其余的下一轮再看。
     return alerts[:1]

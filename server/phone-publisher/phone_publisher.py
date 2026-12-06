@@ -175,6 +175,8 @@ def phone_only_aggregate(phone_events: list[dict], day: str) -> tuple[dict | Non
             "metric": e["metric"],
             "value_text": e.get("value_text"),
             "value_num": e.get("value_num"),
+            # 温度、通知动作这类状态量在 meta 里；不带的话 build_phone 会少算
+            "meta": e.get("meta") or {},
         }
         for e in phone_events
     ]

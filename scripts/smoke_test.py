@@ -2508,8 +2508,76 @@ def t_reflex_rules():
     assert rx.evaluate(afternoon, day, events=[], phone=None, snap=None,
                        state={}) == []
 
+    # 6. 采集器半瞎：通知监听掉了，但 app_switch 照常上报 ——
+    #    这正是 sensor_silent 抓不到的那种坏（2026-12-02 实测哑了五天）。
+    def ds(min_ago, listener, perm=0):
+        return {"metric": "device_state",
+                "ts_utc": iso(afternoon - td(minutes=min_ago)),
+                "meta": {"notif_listener": listener, "notif_perm": perm}}
 
-check("reflex: 熬夜/亮屏/娱乐/久坐 —— 边界、冷却、答题时不打断",
+    blind = [ds(10, 0), ds(25, 0),
+             {"metric": "app_switch", "ts_utc": iso(afternoon - td(minutes=3))}]
+    got = rx.evaluate(afternoon, day, events=blind, phone=None, snap=None, state={})
+    assert [a["key"] for a in got] == ["collector_blind"], got
+    assert "Notification access is off" in got[0]["text"], got[0]
+
+    # 权限是开的、服务没绑上 → 文案得指另一条修法（关了再开，不是去开权限）
+    got = rx.evaluate(afternoon, day, events=[ds(10, 0, perm=1), ds(25, 0, perm=1)],
+                      phone=None, snap=None, state={})
+    assert "not bound" in got[0]["text"], got[0]
+
+    # 只有最近一条是 0（改权限/重绑的瞬间）→ 不报
+    assert rx.evaluate(afternoon, day, events=[ds(10, 0), ds(25, 1)],
+                       phone=None, snap=None, state={}) == []
+
+    # 老版本 App 不带这个字段 → 不猜
+    old = [{"metric": "device_state", "ts_utc": iso(afternoon - td(minutes=10)), "meta": {}}]
+    assert rx.evaluate(afternoon, day, events=old + [ds(30, 0)],
+                       phone=None, snap=None, state={}) == []
+
+    # 心跳本身陈旧（手机没电/没网）→ 不是权限问题，别报「去开通知使用权」
+    assert rx.evaluate(afternoon, day, events=[ds(90, 0), ds(105, 0)],
+                       phone=None, snap=None, state={}) == []
+
+    # 7. 当天不变量：心跳新鲜 + 一堆 app_switch，却没有一条 screen_on。
+    #    老版本 App 没有 notif_listener，这条是那种情况下唯一能发现「屏幕这一路哑了」的。
+    def sw(n):
+        return [{"metric": "app_switch", "ts_utc": iso(afternoon - td(minutes=5 + i))}
+                for i in range(n)]
+
+    plain = [{"metric": "device_state", "ts_utc": iso(afternoon - td(minutes=10)),
+              "meta": {"dnd": 1}}]        # 老 App 的心跳：没有 notif_* 字段
+    got = rx.evaluate(afternoon, day, events=plain + sw(8),
+                      phone=None, snap=None, state={})
+    assert [a["key"] for a in got] == ["day_degraded"], got
+    assert "zero screen_on" in got[0]["text"], got[0]
+
+    # 有 screen_on（哪怕一条）→ 只是今天用得少，不是缺数据
+    assert rx.evaluate(afternoon, day,
+                       events=plain + sw(8) + [
+                           {"metric": "screen_on", "ts_utc": iso(afternoon - td(minutes=40))}],
+                       phone=None, snap=None, state={}) == []
+
+    # 切换太少 → 可能真的一整天没怎么碰手机，别喊
+    assert rx.evaluate(afternoon, day, events=plain + sw(2),
+                       phone=None, snap=None, state={}) == []
+
+    # 上午不报：阈值小时之前，0 亮屏还说得过去
+    morning = afternoon.replace(hour=9)
+    msw = [{"metric": "app_switch", "ts_utc": iso(morning - td(minutes=5 + i))}
+           for i in range(8)]
+    assert rx.evaluate(morning, day,
+                       events=[{"metric": "device_state",
+                                "ts_utc": iso(morning - td(minutes=10)), "meta": {}}] + msw,
+                       phone=None, snap=None, state={}) == []
+
+    # 同一个毛病两条规则都能抓时，报有原因的那条（collector_blind 先注册）
+    assert [a["key"] for a in rx.evaluate(
+        afternoon, day, events=[ds(10, 0), ds(25, 0), *sw(8)],
+        phone=None, snap=None, state={})] == ["collector_blind"]
+
+
+check("reflex: 熬夜/亮屏/娱乐/久坐/传感器/采集器半瞎/当天缺屏 —— 边界、冷却、答题时不打断",
       t_reflex_rules)
 
 
