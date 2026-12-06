@@ -802,6 +802,15 @@ def build_phone(rows: list[sqlite3.Row]) -> dict | None:
         print(f"  ⚠️ phone: {app_switches} app switches but zero screen_on — withholding "
               "screen metrics (collector blind, not a quiet day)", file=sys.stderr)
 
+    # 解锁只有 USER_PRESENT 广播一个源，亮屏可以从系统历史回补 —— 两个源的覆盖范围
+    # 不一样，直接并排放就会出现「解锁 1 次 / 亮屏 25 次」这种自己打自己的数字。
+    # 逻辑上每次解锁都伴随一次亮屏，实测 11-01~12-01 的 unlock/screen_on 落在 0.54–1.0
+    # （最低是 11-27 的 7/13）；低于 1/3 就说明广播那条当天是断的，只采到了尾巴，
+    # 这时用 screen_on 兜一个近似值。
+    # ⚠️ 近似：抬手亮屏、通知亮屏并没有解开锁，所以这条只会**抬高**被漏掉的解锁数。
+    if not screen_blind and screen_on > 0 and unlocks * 3 < screen_on:
+        unlocks = screen_on
+
     out = {
         "unlocks": None if screen_blind else unlocks,
         "screenOn": None if screen_blind else screen_on,

@@ -5268,6 +5268,61 @@ check("publish: 生活活动进 Life 维度，同时进 collapsedHours 并集",
       t_publish_activity_life)
 
 
+def _screen_rows(unlock=0, on=0, off=0, switches=0, heartbeat=False):
+    """按分钟递增造手机事件行（build_phone 只按下标取值，dict 行就够）。"""
+    rows = []
+    minute = 0
+
+    def push(metric, value_text="", value_num=0):
+        nonlocal minute
+        minute += 1
+        rows.append({"ts_utc": f"2026-12-06T{minute // 60:02d}:{minute % 60:02d}:00Z",
+                     "metric": metric, "value_text": value_text,
+                     "value_num": value_num, "meta": {}})
+
+    for _ in range(unlock):
+        push("unlock")
+    for _ in range(on):
+        push("screen_on")
+    for _ in range(off):
+        push("screen_off")
+    for _ in range(switches):
+        push("app_switch", "com.tencent.mm")
+    if heartbeat:
+        push("device_state")
+    return rows
+
+
+def t_publish_unlock_proxy():
+    """解锁数太薄时用 screen_on 兜底，但真实比例不许盖。
+
+    解锁只有 USER_PRESENT 广播一个源，亮屏可以从系统历史回补 —— 两个源覆盖范围
+    不同，并排放会写成「解锁 1 次 / 亮屏 129 次」。实测 11-01~12-01 健康天的
+    unlock/screen_on 落在 0.54–1.0，低于 1/3 判为断链尾巴。
+    """
+    import publish_life_site as PL
+
+    # 断链的尾巴（12-06：广播 17:20 才恢复）→ 用亮屏数兜
+    p = PL.build_phone(_screen_rows(unlock=1, on=25, off=24, switches=30, heartbeat=True))
+    assert p["unlocks"] == 25, p
+
+    # 健康天 15/19 = 0.79 → 保留真实解锁数
+    p = PL.build_phone(_screen_rows(unlock=15, on=19, off=18, switches=30, heartbeat=True))
+    assert p["unlocks"] == 15, p
+
+    # 完全没有解锁事件的那几天（12-02~12-05 那种）→ 整段兜成亮屏数
+    p = PL.build_phone(_screen_rows(unlock=0, on=129, off=129, switches=30, heartbeat=True))
+    assert p["unlocks"] == 129 and p["screenOn"] == 129, p
+
+    # 采集器全哑：兜底不能把 null 变成数字
+    p = PL.build_phone(_screen_rows(unlock=0, on=0, off=0, switches=30, heartbeat=True))
+    assert p["unlocks"] is None and p["screenOn"] is None, p
+
+
+check("publish: 解锁数过薄时用 screen_on 兜底（0.54–1.0 实测比例 / 全哑仍 null）",
+      t_publish_unlock_proxy)
+
+
 print("\n[30] Normalize: new domains land on the timeline")
 
 

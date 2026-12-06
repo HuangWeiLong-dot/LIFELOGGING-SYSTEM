@@ -274,6 +274,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Publish relay phone events to the site")
     ap.add_argument("--dry-run", action="store_true", help="只打印，不 POST、不写状态")
     ap.add_argument("--days", type=int, default=WINDOW_DAYS, help="只发布最近 N 天")
+    # 下面那个「文件没动就跳过」是按 mtime+size 走的快路径：它只看源文件，
+    # 不看聚合代码。改了 build_phone 的口径（比如屏幕四项留 null）之后，
+    # 已经发过的那几天不会重算 —— 得用 --force 走一遍完整哈希对比。
+    # 不会乱发：内容哈希相同的日子仍然会被跳过。
+    ap.add_argument("--force", action="store_true",
+                    help="忽略快路径，重算窗口内每一天（聚合逻辑改了之后用它推平历史）")
     args = ap.parse_args()
 
     if not args.dry_run and not TOKEN:
@@ -299,7 +305,8 @@ def main() -> int:
             continue
         scanned += 1
         prev = days_state.get(day)
-        if (prev and prev.get("mtime_ns") == st.st_mtime_ns
+        if (not args.force and prev
+                and prev.get("mtime_ns") == st.st_mtime_ns
                 and prev.get("size") == st.st_size):
             new_state[day] = prev
             skipped += 1
