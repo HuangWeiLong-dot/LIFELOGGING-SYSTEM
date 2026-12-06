@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""反射弧：从当天数据里认出一个**现在值得打断你**的状态，推一句飞书。
+"""反射弧：从当天数据里认出一个**现在值得打断你**的状态，推一句提醒。
 
 **它和「问答」的区别**
 
@@ -169,7 +169,7 @@ def _late(now: datetime) -> bool:
 
 
 def _alert(key: str, title: str, lines: list[str]) -> dict:
-    # title / lines 都是英文，卡片那边直接拿去排版（见 feishu_bot.alert_card）
+    # title / lines 都是英文，投递方直接拿去排版（见 reflex_check.py 的站点横幅）
     return {"key": key, "title": title, "lines": lines,
             "text": f"⚡ {title}\n" + "\n".join(lines)}
 
@@ -182,13 +182,9 @@ def evaluate(now: datetime, day_iso: str, *, events: list[dict],
     `state` 的形状：``{"day": "...", "fired": {"<key>": "<iso>"},
                        "last_at": "<iso>"}``
 
-    ⚠️ `awaiting=True`（正有一道题在等答案）时**什么都不发**：
-       飞书里那条提醒会被当成题目的答案，而你刚打了一半的字就没了。
-       提醒晚一轮不要紧，答案丢了补不回来。
-
-       机器人那边的判据比这个布尔更细：它看「这题是什么时候发的」，
-       只拦最近一小时内的题 —— 昨晚 23:00 没答的题会一直挂在 awaiting 上，
-       拿它挡的话凌晨的Late night提醒就永远发不出去（见 feishu_bot.reflex_tick）。
+    ⚠️ `awaiting=True`（正有一道题在等答案时）**什么都不发**：当时的投递方是
+       飞书机器人，提醒会被当成题目的答案吃掉。站点横幅没有这个冲突
+       （reflex_check.py 永远传 False），这个开关只为旧机器人留着。
     """
     if awaiting:
         return []

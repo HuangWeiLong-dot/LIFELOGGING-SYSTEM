@@ -1,0 +1,30 @@
+# systemd 单元 —— 跑反射弧，提醒发到站点横幅（LIFE 页顶部）
+#
+# 安装（当前服务器是 Docker 部署，镜像里带着 /app 下的代码）：
+#   sudo cp lifelogging-reflex.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now lifelogging-reflex.timer
+#
+# 令牌在 /etc/lifelogging/watch.env（和 phone/watch-publisher 共用同一个
+# LIFE_INGEST_TOKEN）。不要写进这个文件 —— 它是要进 git 的。
+#
+# ⚠️ 改完要 `daemon-reload` 才生效，只 restart 不行。
+# ⚠️ 脚本在镜像里：改完 reflex.py / reflex_check.py 要重新
+#    `docker compose build relay`，timer 下一轮自动用新镜像。
+
+[Unit]
+Description=LifeLogging - run reflex rules and push alerts to the site banner
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+
+# 和中继同一个身份、同一个数据目录：只读 phone-*.jsonl / desktop-latest.json，
+# 状态和反馈日志写在同一个目录（reflex-state.json / reflex-log.jsonl）。
+User=root
+Group=root
+
+WorkingDirectory=/srv/stacks/lifelogging
+ExecStart=/usr/bin/docker run --rm --network edge --workdir /app -v /srv/stacks/lifelogging/data:/var/lib/lifelogging --env-file /srv/stacks/lifelogging/env/watch.env --env RELAY_DATA_DIR=/var/lib/lifelogging --env LIFE_PHONE_TZ=Asia/Shanghai lifelogging:local python server/reflex/reflex_check.py
+TimeoutStartSec=120

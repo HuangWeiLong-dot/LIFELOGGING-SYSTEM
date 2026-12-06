@@ -99,6 +99,9 @@ except (AttributeError, ValueError):  # 极老的 Python 或已被替换的流
 
 # 让 `import live` 在「直接跑脚本」和「被 importlib 加载」两种情况下都成立。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# reflex 已经搬去 server/reflex/（飞书弃用后由独立的 reflex_check.py 跑）。
+# 这里只是规则库的旧引用，改到那边去读同一份。
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "reflex"))
 # `live_questions`（收尾题的生成器）在 scripts/ 下。它是**延迟 import** 的
 # （见 handle_end_day）—— 那个模块在 import 时会 load_config()，不想让它
 # 影响机器人启动。

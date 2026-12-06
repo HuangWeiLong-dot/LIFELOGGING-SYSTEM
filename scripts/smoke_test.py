@@ -2428,7 +2428,7 @@ def t_reflex_rules():
 
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
-        "reflex_t", root / "server" / "feishu-bot" / "reflex.py")
+        "reflex_t", root / "server" / "reflex" / "reflex.py")
     rx = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(rx)
 
@@ -2594,7 +2594,7 @@ def t_reflex_outcomes():
 
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
-        "reflex_out", root / "server" / "feishu-bot" / "reflex.py")
+        "reflex_out", root / "server" / "reflex" / "reflex.py")
     rx = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(rx)
 
@@ -2692,6 +2692,115 @@ check("reflex: 只拦「一小时内的题」，挂了一晚的旧题不挡提�
       t_reflex_awaiting_gate)
 
 
+def t_reflex_check_runner():
+    """执行器（reflex_check.py）：取数 → 评估 → 投递，发失败不记「已发」。
+
+    飞书弃用后规则的唯一调用方没了 —— 2026-12-02 起采集器哑了 5 天，7 条
+    规则一条没响过。这里钉住的是「跑」这件事本身：投递失败时状态不推进，
+    下一轮才会重试；dry-run 什么都不写。
+    """
+    import importlib.util
+
+    root = Path(__file__).resolve().parent.parent
+    tmp = Path(tempfile.mkdtemp(prefix="reflex-check-"))
+    old_env = os.environ.get("RELAY_DATA_DIR")
+    os.environ["RELAY_DATA_DIR"] = str(tmp)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "reflex_check_t", root / "server" / "reflex" / "reflex_check.py")
+        rc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rc)
+    finally:
+        if old_env is None:
+            os.environ.pop("RELAY_DATA_DIR", None)
+        else:
+            os.environ["RELAY_DATA_DIR"] = old_env
+
+    tz = ZoneInfo("Asia/Shanghai")
+    now = datetime(2026, 12, 6, 13, 30, tzinfo=tz)
+
+    # 当天中继落盘的样子：心跳新鲜（notif_listener 开着）、12 点后一堆
+    # app_switch、**一条 screen_on 都没有** → day_degraded。
+    # 末尾故意留一行写坏的半行（断电常见），不能拖垮整天。
+    rows = [
+        {"ts_utc": "2026-12-06T05:25:00Z", "domain": "phone",
+         "metric": "device_state", "meta": {"notif_listener": 1}},
+    ] + [
+        {"ts_utc": f"2026-12-06T04:{m:02d}:00Z", "domain": "phone",
+         "metric": "app_switch", "value_text": "com.tencent.mm"}
+        for m in (5, 12, 20, 30, 40, 50)
+    ]
+    day_file = tmp / "phone-2026-12-06.jsonl"
+    day_file.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        + '{"ts_utc": "2026-12-06T05', encoding="utf-8")
+
+    calls = []
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+    class _Httpx:
+        fail = False
+
+        @staticmethod
+        def post(url, json=None, headers=None, timeout=None):  # noqa: A002
+            if _Httpx.fail:
+                raise RuntimeError("网络断了")
+            calls.append({"url": url, "json": json, "headers": headers})
+            return _Resp()
+
+    rc.httpx = _Httpx
+
+    # ① 命中规则 → 一条横幅记录发到站点，状态与日志都推进
+    assert rc.run_once(now=now) == 0
+    assert len(calls) == 1, calls
+    body = calls[0]["json"]
+    assert body["v"] == 1 and len(body["alerts"]) == 1, body
+    rec = body["alerts"][0]
+    assert rec["rule"] == "day_degraded" and rec["title"] == "Degraded day", rec
+    assert rec["id"] == "day_degraded-20261206T133000", rec
+    assert rec["day"] == "2026-12-06" and rec["ts"] == "2026-12-06T13:30:00+08:00", rec
+    assert rec["lines"] and calls[0]["headers"]["Authorization"].startswith("Bearer ")
+    st = json.loads((tmp / "reflex-state.json").read_text(encoding="utf-8"))
+    assert st["fired"].get("day_degraded"), st
+    log = [json.loads(x) for x in
+           (tmp / "reflex-log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r for r in log if r.get("kind") == "sent" and r.get("rule") == "day_degraded"]
+
+    # ② 发送失败 → 不记「已发」，下一轮才重试（冷却只在成功后推进）
+    (tmp / "reflex-state.json").unlink()
+    (tmp / "reflex-log.jsonl").unlink()
+    calls.clear()
+    _Httpx.fail = True
+    assert rc.run_once(now=now) == 0
+    assert not calls, "发失败就不该有已发记录"
+    assert not (tmp / "reflex-state.json").exists()
+    assert not (tmp / "reflex-log.jsonl").exists()
+
+    # ③ dry-run：只打印，不写状态、不发站点
+    assert rc.run_once(dry_run=True, now=now) == 0
+    assert not calls and not (tmp / "reflex-state.json").exists()
+
+    # ④ 反馈回路：70 分钟前发过一条，+15/+60 两个窗口都补一行「后来发生了什么」
+    _Httpx.fail = False
+    early = now - timedelta(minutes=70)
+    (tmp / "reflex-log.jsonl").write_text(json.dumps({
+        "kind": "sent", "id": "late_night-20261206T122000", "rule": "late_night",
+        "ts": early.isoformat(timespec="seconds"), "text": "x",
+    }) + "\n", encoding="utf-8")
+    assert rc.run_once(now=now) == 0
+    log = [json.loads(x) for x in
+           (tmp / "reflex-log.jsonl").read_text(encoding="utf-8").splitlines()]
+    windows = {r.get("window_min") for r in log if r.get("kind") == "outcome"}
+    assert windows == {15, 60}, windows
+
+
+check("reflex: 执行器发失败不记已发、dry-run 不落盘、+15/+60 反馈补记",
+      t_reflex_check_runner)
+
+
 def t_features():
     """状态向量：字段来自已算好的 timeline，缺的源**不补 0**。
 
@@ -2751,7 +2860,7 @@ def t_features():
     import importlib.util
     root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
-        "reflex_leisure", root / "server" / "feishu-bot" / "reflex.py")
+        "reflex_leisure", root / "server" / "reflex" / "reflex.py")
     rx = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(rx)
     import normalize
